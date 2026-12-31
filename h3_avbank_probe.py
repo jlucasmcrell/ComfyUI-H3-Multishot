@@ -25,12 +25,28 @@ and they stand down. So this wrapper:
      the other stands down cleanly. Load order stops mattering.
 """
 
+from itertools import zip_longest
+
 import comfy.model_base as _mb
 import node_helpers
 
 # ComfyUI-H3-Motion-Context's shared ABI (patch_payload.py). Declaring the
 # marker promises our wrapper subsumes theirs - keep the body a superset.
 _MC_MARKER = "_h3_motion_context_payload_patch"
+
+
+def _native_merge_complete(payload, keyframes, refs):
+    """Check PackedLayout order by identity, without comparing tensor values."""
+    for name, field in (("cond_video_latents", "latent"),
+                        ("cond_audio_latents", "audio_latent")):
+        actual = payload.get(name, ())
+        if not isinstance(actual, (tuple, list)):
+            return False
+        expected = (item[field] for group in (keyframes, refs)
+                    for item in group if item.get(field) is not None)
+        if any(a is not b for a, b in zip_longest(actual, expected, fillvalue=object())):
+            return False
+    return True
 
 
 def _apply_merge_patch():
@@ -57,6 +73,15 @@ def _apply_merge_patch():
             print("[H3AVBank] could not reach the H3 payload - keyframe "
                   "latents may be overwritten by refs", flush=True)
             return out
+        # frame_count only when the graph supplied one - overwriting a value
+        # the original already set with None breaks the last-frame anchor
+        fc = kwargs.get("minimax_frame_count")
+        if fc is not None:
+            payload["frame_count"] = fc
+        # Recent ComfyUI versions already merge both streams. Rebuilding the
+        # payload here can discard a continuation's audio keyframe.
+        if _native_merge_complete(payload, kf, refs):
+            return out
         # layout packs keyframe cond rows FIRST, then ref rows - the latent
         # list must match that order
         payload["cond_video_latents"] = (
@@ -68,11 +93,6 @@ def _apply_merge_patch():
                if r.get("audio_latent") is not None]
         if aud:
             payload["cond_audio_latents"] = aud
-        # frame_count only when the graph supplied one - overwriting a value
-        # the original already set with None breaks the last-frame anchor
-        fc = kwargs.get("minimax_frame_count")
-        if fc is not None:
-            payload["frame_count"] = fc
         return out
 
     extra_conds._h3_avbank_merge = True
